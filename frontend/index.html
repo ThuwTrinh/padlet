@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <title>Realtime Whiteboard Full Realtime Text</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.0/fabric.min.js"></script>
+  <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+  <style>
+    body {
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 20px;
+    }
+
+    canvas {
+      border: 1px solid #000;
+      margin-top: 10px;
+    }
+
+    button {
+      margin-right: 5px;
+      margin-bottom: 5px;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div>
+    <button id="pen">Pen</button>
+    <button id="eraser">Eraser</button>
+    <button id="select">Select</button>
+    <button id="addText">Text</button>
+    <button id="undo">Undo</button>
+    <button id="redo">Redo</button>
+    <button id="clear">Clear</button>
+  </div>
+
+  <canvas id="board" width="800" height="600"></canvas>
+
+    <script>
+      const canvas = new fabric.Canvas('board', { isDrawingMode: true, selection: true });
+      const socket = io();
+      const undoStack = [];
+      const redoStack = [];
+
+      // Bút mặc định
+      canvas.freeDrawingBrush.width = 2;
+      canvas.freeDrawingBrush.color = '#000';
+
+      // helper: serialize object with useful props
+      function serializeObject(obj) {
+        // chọn những thuộc tính cần thiết tuỳ loại object
+        if (obj.type === 'path') {
+          return obj.toObject(['path', 'stroke', 'strokeWidth', 'left', 'top', 'scaleX', 'scaleY', 'angle']);
+        } else if (obj.type === 'textbox' || obj.type === 'i-text' || obj.type === 'text') {
+          return obj.toObject(['left', 'top', 'width', 'height', 'fill', 'fontSize', 'text', 'scaleX', 'scaleY', 'angle']);
+        } else if (obj.type === 'circle') {
+          return obj.toObject(['left', 'top', 'radius', 'fill', 'scaleX', 'scaleY']);
+        } else {
+          return obj.toObject();
+        }
+      }
+
+      // Pen mode
+      document.getElementById('pen').onclick = () => {
+        canvas.isDrawingMode = true;
+        canvas.freeDrawingBrush.color = '#000';
+        canvas.freeDrawingBrush.width = 2;
+        canvas.forEachObject(obj => obj.selectable = false);
+      };
+
+      // Eraser mode
+      document.getElementById('eraser').onclick = () => {
+        canvas.isDrawingMode = false;
+        canvas.selection = false;
+        canvas.defaultCursor = 'crosshair';
+
+        canvas.off('mouse:down');
+        canvas.on('mouse:down', e => {
+          const target = e.target;
+          if (target) {
+            const serialized = serializeObject(target);
+            undoStack.push({ action: 'remove', id: target.id, serialized });
+            redoStack.length = 0;
+
+            canvas.remove(target);
+            socket.emit('object:removed', { id: target.id });
+          }
+        });
+      };
+
+      // Select mode
+      document.getElementById('select').onclick = () => {
+        canvas.isDrawingMode = false;
+        canvas.selection = true;
+        canvas.forEachObject(obj => obj.selectable = true);
+
+        canvas.off('mouse:down');
+      };  
+
+      // Add text
+      document.getElementById('addText').onclick = () => {
+        canvas.isDrawingMode = false;
+        canvas.selection = false;
+        canvas.defaultCursor = 'crosshair';
+
+        let rectPreview = null;
+        let startX, startY;
+
+        canvas.off('mouse:down');
+        canvas.off('mouse:move');
+        canvas.off('mouse:up');
+
+        canvas.forEachObject(obj => obj.selectable = false);
+
+        canvas.on('mouse:down', function (opt) {
+          const pointer = canvas.getPointer(opt.e);
+          startX = pointer.x;
+          startY = pointer.y;
+
+          rectPreview = new fabric.Rect({
+            left: startX,
+            top: startY,
+            fill: 'rgba(0,0,0,0.05)',
+            stroke: 'rgba(0,0,0,0.3)',
+            strokeDashArray: [5, 5],
+            selectable: false,
+            evented: false
+          });
+          canvas.add(rectPreview);
+        });
+
+        canvas.on('mouse:move', function (opt) {
+          if (!rectPreview) return;
+          const pointer = canvas.getPointer(opt.e);
+          rectPreview.set({
+            width: Math.abs(pointer.x - startX),
+            height: Math.abs(pointer.y - startY),
+            left: Math.min(pointer.x, startX),
+            top: Math.min(pointer.y, startY)
+          });
+          canvas.renderAll();
+        });
+
+        canvas.on('mouse:up', function () {
+          if (!rectPreview) return;
+
+          const { left, top, width, height } = rectPreview;
+
+          const textbox = new fabric.Textbox('', {
+            left,
+            top,
+            width: Math.max(width, 100),
+            fontSize: 20,
+            fill: '#000',
+            selectable: true,
+            editable: true,
+            editingBorderColor: 'rgba(0,0,0,0.2)',
+            cornerColor: 'blue',
+            transparentCorners: false,
+            lockScalingY: true,
+            lockRotation: true,
+            breakWords: true,
+            splitByGrapheme: true,
+          });
+
+          textbox.id = Date.now().toString();
+
+          textbox.on('scaling', () => {
+            textbox.set({
+              scaleY: 1,
+              height: textbox.height
+            });
+          });
+
+          // khi text thay đổi, emit lên server
+          textbox.on('changed', () => {
+            socket.emit('text:changed', { id: textbox.id, text: textbox.text });
+          });
+
+          canvas.remove(rectPreview);
+          canvas.add(textbox).setActiveObject(textbox);
+          canvas.renderAll();
+
+          // push vào undo stack bằng serialized (chú ý: action = 'add')
+          const serialized = serializeObject(textbox);
+          undoStack.push({ action: 'add', id: textbox.id, serialized });
+          redoStack.length = 0;
+
+          socket.emit('object:added', {
+            id: textbox.id,
+            props: serialized
+          });
+
+          textbox.enterEditing();
+          textbox.hiddenTextarea?.focus();
+
+          rectPreview = null;
+
+          // restore events (thoát chế độ add text)
+          exitTextMode();
+        });
+
+        function exitTextMode() {
+          canvas.off('mouse:down');
+          canvas.off('mouse:move');
+          canvas.off('mouse:up');
+
+          canvas.forEachObject(obj => obj.selectable = true);
+          canvas.selection = true;
+          canvas.defaultCursor = 'default';
+        }
+      };
+
+      // Undo
+      document.getElementById('undo').onclick = () => {
+        const last = undoStack.pop();
+        if (!last) return;
+
+        if (last.action === 'add') {
+          // undo add => remove object by id
+          const obj = canvas.getObjects().find(o => o.id === last.id);
+          if (obj) canvas.remove(obj);
+
+          redoStack.push(last);
+          socket.emit('object:removed', { id: last.id });
+        } else if (last.action === 'remove') {
+          // undo remove => recreate from serialized
+          addObjectToCanvas({ id: last.id, props: last.serialized }, false);
+          redoStack.push(last);
+          socket.emit('object:added', { id: last.id, props: last.serialized });
+        }
+        canvas.renderAll();
+      };
+
+      // Redo
+      document.getElementById('redo').onclick = () => {
+        const last = redoStack.pop();
+        if (!last) return;
+
+        if (last.action === 'add') {
+          // redo add => recreate object
+          addObjectToCanvas({ id: last.id, props: last.serialized }, false);
+          undoStack.push(last);
+          socket.emit('object:added', { id: last.id, props: last.serialized });
+        } else if (last.action === 'remove') {
+          // redo remove => remove object again
+          const obj = canvas.getObjects().find(o => o.id === last.id);
+          if (obj) canvas.remove(obj);
+          undoStack.push(last);
+          socket.emit('object:removed', { id: last.id });
+        }
+        canvas.renderAll();
+      };
+
+      // Clear
+      document.getElementById('clear').onclick = () => {
+        canvas.clear();
+        undoStack.length = 0;
+        redoStack.length = 0;
+        socket.emit('canvas:clear');
+      };
+
+      // Path created (drawing)
+      canvas.on('path:created', e => {
+        const path = e.path;
+        path.id = Date.now().toString();
+        path.selectable = false;
+
+        const serialized = serializeObject(path);
+        undoStack.push({ action: 'add', id: path.id, serialized });
+        redoStack.length = 0;
+
+        socket.emit('object:added', {
+          id: path.id,
+          props: serialized
+        });
+      });
+
+      // Object modified
+      canvas.on('object:modified', e => {
+        const obj = e.target;
+        if (!obj || !obj.id) return;
+        socket.emit('object:modified', {
+          id: obj.id,
+          props: serializeObject(obj)
+        });
+      });
+
+      // Add object helper (from server or recreate)
+      // pushStack = false => don't push into undoStack (useful for remote / undo-redo)
+      function addObjectToCanvas(obj, pushStack = false) {
+        let fabricObj;
+        const props = obj.props || {};
+
+        if (props.text !== undefined) {
+          fabricObj = new fabric.Textbox(props.text, props);
+          // attach changed listener so local edits get emitted
+          fabricObj.on('changed', () => {
+            socket.emit('text:changed', { id: fabricObj.id, text: fabricObj.text });
+          });
+        } else if (props.path !== undefined) {
+          fabricObj = new fabric.Path(props.path, props);
+        } else if (props.radius !== undefined) {
+          fabricObj = new fabric.Circle(props);
+        } else if (props.width !== undefined && props.height !== undefined) {
+          fabricObj = new fabric.Rect(props);
+        } else {
+          // fallback: try to enliven (not used here)
+          return;
+        }
+
+        fabricObj.id = obj.id;
+        canvas.add(fabricObj);
+        if (pushStack) {
+          const serialized = serializeObject(fabricObj);
+          undoStack.push({ action: 'add', id: fabricObj.id, serialized });
+        }
+      }
+
+      // Socket listeners
+      socket.on('object:sync', data => data.objects.forEach(obj => addObjectToCanvas(obj, false)));
+      socket.on('object:added', data => addObjectToCanvas(data, false));
+      socket.on('object:removed', data => {
+        const obj = canvas.getObjects().find(o => o.id === data.id);
+        if (obj) canvas.remove(obj);
+      });
+      socket.on('object:modified', data => {
+        const obj = canvas.getObjects().find(o => o.id === data.id);
+        if (obj) {
+          obj.set(data.props);
+          canvas.renderAll();
+        }
+      });
+      socket.on('canvas:clear', () => {
+        canvas.clear();
+        undoStack.length = 0;
+        redoStack.length = 0;
+      });
+
+      // optionally listen for text:changed from server to update remote textboxes
+      socket.on('text:changed', data => {
+        const obj = canvas.getObjects().find(o => o.id === data.id);
+        if (obj && typeof data.text === 'string') {
+          obj.text = data.text;
+          canvas.renderAll();
+        }
+      });
+    </script>
+
+
+</body>
+
+</html>
